@@ -6,7 +6,7 @@ import torch.utils.checkpoint
 import torch.nn.functional as F
 
 from config import *
-from probes import register
+from probes import register, FLOOR
 from lora import LoRAdapter
 from cache import SlidingKVCache
 from parametrization import Parametrization
@@ -534,7 +534,94 @@ def _embedding_metrics(_module, inputs, output, ctx) -> dict[str, torch.Tensor]:
     }
 
 
+def _attention_qk(module: MultiHeadAttentionModule, inputs) -> tuple[torch.Tensor, torch.Tensor]:
+    """The module's normed, RoPE'd q and k on the probe batch, (B, H, S, d_head) each,
+    recomputed from its input."""
+    x, cos_sin = inputs[0], (inputs[5] if len(inputs) > 5 else None)
+    B, S = x.shape[:2]
+    q, k, _ = module.Wqkv(x).split(module.attn_dim, dim=-1)
+    q, k = (t.view(B, S, module.heads, -1).transpose(1, 2) for t in (q, k))
+    if module.q_norm is not None:
+        q, k = module.q_norm(q), module.k_norm(k)
+    if cos_sin is not None:
+        q, k = module._apply_rotary(q, k, cos_sin[0], cos_sin[1])
+    return q, k
+
+
+def _attention_weights(q: torch.Tensor, k: torch.Tensor, scale: float | None, ctx) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Causal, pad-masked attention rows from (B, H, S, d) q and k.
+
+    Returns (attn, n_keys, query_ok): attn is (B, H, S, S) float32, zero outside
+    each query's causal, non-pad keys; n_keys is (B, S), how many keys each query
+    sees; query_ok is (B, S), True at queries that are
+    valid AND see at least two keys. Position 0 sees only itself, so its row is
+    the same one-hot for every head at any length; counting it would add a
+    constant 1/S of perfect similarity and zero entropy, which drifts with S.
+    """
+    q, k = q.float(), k.float()
+    S = q.shape[2]
+    scale = scale if scale is not None else q.shape[-1] ** -0.5
+
+    keep = torch.ones(S, S, dtype=torch.bool, device=q.device).tril() & ctx.valid[:, None, :]   # (B, S, S)
+    scores = (q @ k.transpose(-1, -2) * scale).masked_fill(~keep[:, None], float("-inf"))
+    attn = torch.softmax(scores, dim=-1).nan_to_num(0.0)                                       # (B, H, S, S)
+    n_keys = keep.sum(-1)                                                                      # (B, S)
+    return attn, n_keys, ctx.valid & (n_keys >= 2)
+
+
+def _attention_head_metrics(module: MultiHeadAttentionModule, inputs, _output, ctx) -> dict[str, torch.Tensor]:
+    q, k = _attention_qk(module, inputs)
+    return attention_head_metrics(q, k, module.scale, ctx)
+
+
+def attention_head_metrics(q: torch.Tensor, k: torch.Tensor, scale: float | None, ctx) -> dict[str, torch.Tensor]:
+    """attn2: per-head attention sharpness, and how alike the heads attend, from a
+    module's (B, H, S, d) q and k. A subclass that builds q/k differently (model5's
+    rotated heads) passes its own, so every arm reads on one scale.
+
+      headXX/entropy   mean over valid queries of H(row) / ln(n_keys): the head's
+                       attention entropy as a fraction of the most it could have,
+                       uniform over every key the query can see. 1 = the head
+                       averages its whole context; -> 0 = it picks one key.
+                       Divided per query by ln(n_keys) because raw entropy grows
+                       with how many keys a query sees -- with the position and so
+                       with seq_len -- and a fixed habit would read differently at
+                       every length.
+      heads/similarity mean over head pairs and valid queries of the cosine between
+                       two heads' attention rows. 1 = the heads attend identically
+                       (effectively one head); ~0 = disjoint keys.
+
+    Invariance: neither depends on embed_dim or d_head (they read only attention
+    probabilities; the logit scale is the module's own), on depth (one reading per
+    layer, reduced by the driver), or on the head count (a mean over pairs, not a
+    sum). Patterns that scale with the context -- uniform, the last half, every
+    other key -- read the same at any seq_len. A pattern of FIXED width (the last 3
+    keys) honestly reads sharper and less alike against a longer context: that is
+    a real change in what fraction of the context it uses, under any overlap measure.
+    Position 0 (one key) is excluded; see _attention_weights.
+    """
+    attn, n_keys, query_ok = _attention_weights(q, k, scale, ctx)
+    H = attn.shape[1]
+    count = query_ok.sum().clamp_min(1)
+
+    def masked_mean(values: torch.Tensor) -> torch.Tensor:          # (B, S) -> ()
+        return torch.where(query_ok, values, torch.zeros_like(values)).sum() / count
+
+    metrics = {}
+    entropy = -(attn * attn.clamp_min(FLOOR).log()).sum(-1)                         # (B, H, S)
+    normalised = entropy / n_keys.clamp_min(2).float().log()[:, None]
+    for h in range(H):
+        metrics[f"head{h:02d}/entropy"] = masked_mean(normalised[:, h])
+    if H > 1:
+        rows = attn / attn.norm(dim=-1, keepdim=True).clamp_min(FLOOR)
+        cos = torch.einsum("bhsk,bgsk->bshg", rows, rows)                             # (B, S, H, H)
+        off = ~torch.eye(H, dtype=torch.bool, device=attn.device)
+        metrics["heads/similarity"] = masked_mean(cos[..., off].mean(-1))
+    return metrics
+
+
 register("attn", lambda m: isinstance(m, MultiHeadAttentionModule), per_site=False)(_sublayer_metrics)
+register("attn2", lambda m: type(m) is MultiHeadAttentionModule, per_site=False)(_attention_head_metrics)
 register("ffn", lambda m: isinstance(m, GatedFeedForwardModule), per_site=False)(_sublayer_metrics)
 
 register("stream", lambda m: isinstance(m, DecoderModule), per_site=False)(_stream_metrics)
