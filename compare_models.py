@@ -75,6 +75,12 @@ dmup_alpha picks the rule (0.5 Depth-muP, 1 CompleteP). Pre-norm only:
 
     --variant "L4:dmup_depth=4" --variant "L14:n_decoders=14,dmup_depth=4"
 
+n_decoders=0 is a zero-block arm -- embedding, final norm and head only -- the floor
+the tables reach on their own (close to a bigram model), so an arm's gain over its
+own zero-block twin is what its blocks bought:
+
+    --variant "base0:n_decoders=0"
+
 Nothing in this script knows what is inside a model beyond two structural
 assumptions, both of which GPTmodel subclasses satisfy for free: the blocks live
 in `model.decoders`, and each block holds exactly one attention submodule whose
@@ -367,11 +373,11 @@ def describe(variant: Variant) -> str:
 
 def decoder_blocks(model: torch.nn.Module, label: str) -> list[torch.nn.Module]:
     blocks = getattr(model, "decoders", None)
-    if blocks is None or not len(blocks):
+    if blocks is None:
         raise RuntimeError(
-            f"variant '{label}': {type(model).__name__} has no non-empty `decoders`. The "
-            "per-layer diagnostics are the point of this script, so a model whose blocks "
-            "cannot be enumerated cannot be compared here.")
+            f"variant '{label}': {type(model).__name__} has no `decoders`. The per-layer "
+            "diagnostics are the point of this script, so a model whose blocks cannot be "
+            "enumerated cannot be compared here.")
     return list(blocks)
 
 
@@ -1189,6 +1195,9 @@ def report(results: dict[str, dict], args, run_dir: str, fingerprint: str) -> No
     print("\nper-layer token similarity after each block (mean pairwise cosine; -> 1 means collapsed)")
     print("-" * columns)
     for label, r in results.items():
+        if not r["collapse_start"] and not r["collapse_end"]:
+            print(f"{label:{width}s} no blocks (zero-block arm)")
+            continue
         start = " ".join(f"{value:5.2f}" for value in r["collapse_start"])
         end = " ".join(f"{value:5.2f}" for value in r["collapse_end"])
         print(f"{label:{width}s} init [{start} ]   trained [{end} ]")
