@@ -1,3 +1,5 @@
+import copy
+
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
@@ -320,6 +322,18 @@ class GPTmodel(nn.Module):
         return self._project(x)
     
 
+    @staticmethod
+    def output_layers(model: nn.Module) -> list[nn.Linear]:
+        """The layers that write each block's update into the residual stream -- what zero_out zeroes. Every
+        block's attention.Wo and feed_forward.Wd where they exist; a subclass with other blocks overrides this."""
+        layers = []
+        for block in getattr(model, "decoders", []):
+            for sublayer, name in ((getattr(block, "attention", None), "Wo"), (getattr(block, "feed_forward", None), "Wd")):
+                layer = getattr(sublayer, name, None)
+                if isinstance(layer, nn.Linear):
+                    layers.append(layer)
+        return layers
+
     @classmethod
     def build(
         cls,
@@ -372,6 +386,14 @@ class GPTmodel(nn.Module):
                         # Wqkv is fused (embed_dim -> 3 * attn_dim); scale the V third only.
                         qkv_weight = block.attention.Wqkv.weight
                         qkv_weight[qkv_weight.shape[0] // 3 * 2:].mul_(beta)
+
+            if config.zero_out:
+                # Last, so it overrides any rescale above (muP, DeepNorm's beta). Draws no RNG.
+                with torch.no_grad():
+                    for layer in cls.output_layers(model):
+                        nn.init.zeros_(layer.weight)
+                        if layer.bias is not None:
+                            nn.init.zeros_(layer.bias)
 
         if isinstance(config, ModelWithLoRAConfig):
             LoRAdapter.apply_lora(model, config.lora_targets, config.lora_rank, config.lora_alpha, config.lora_dropout)

@@ -46,6 +46,11 @@ Structure: a ScalingRule says how it adjusts each hyperparameter -- per paramete
 init) and per model (block outputs, logits, attention scale) -- with every hook
 defaulting to "unchanged". Parametrization.from_config(config) holds the rules a
 config switches on and combines them; it is the only object callers use.
+
+Other architectures: a ModelConfig subclass may set the class attribute
+PARAMETRIZATION to a Parametrization subclass with its own RULES and classify();
+from_config hands over to it, so build_param_groups, train.py and compare_models.py
+need no change (shell_gpt.py does this).
 """
 import math
 from abc import ABC, abstractmethod
@@ -288,7 +293,16 @@ class Parametrization:
     def from_config(cls, config) -> "Parametrization":
         if config is None:
             return cls(())
+        # A config class may name its own Parametrization subclass (an architecture whose parameters do not
+        # sit at GPTmodel's paths, or that needs other rules); every caller goes through this one entry point.
+        own = getattr(type(config), "PARAMETRIZATION", None)
+        if own is not None and own is not cls and issubclass(own, cls):
+            return own.from_config(config)
         return cls(tuple(rule for rule in (r.from_config(config) for r in cls.RULES) if rule is not None))
+
+    def classify(self, model: nn.Module) -> list[ParamSpec]:
+        """Every parameter of the model with its role; a subclass overrides this for another architecture."""
+        return classify(model)
 
     def __bool__(self) -> bool:
         return bool(self.rules)
@@ -333,7 +347,7 @@ class Parametrization:
         build. Called after the standard init and before anything that builds on it
         (deepnorm's beta), so those apply to scaled weights as they would to standard ones.
         """
-        for spec in classify(model):
+        for spec in self.classify(model):
             factor = math.prod((rule.init(spec) for rule in self.rules), start=1.0)
             if factor != 1.0:
                 spec.param.mul_(factor)
@@ -349,7 +363,7 @@ class Parametrization:
         that read param_groups[0] see the base lr.
         """
         groups: dict[tuple[tuple[Factor, ...], bool], list[nn.Parameter]] = {}
-        for spec in classify(model):
+        for spec in self.classify(model):
             if not spec.param.requires_grad:
                 continue
             decays = spec.name.rsplit(".", 1)[-1] not in no_decay
@@ -371,5 +385,5 @@ class Parametrization:
         """One line for the logs: the adjustments in force."""
         if not self.rules:
             return "muP off"
-        specs = classify(model)
+        specs = self.classify(model)
         return " | ".join(rule.describe(specs) for rule in self.rules)

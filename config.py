@@ -115,6 +115,8 @@ class ModelConfig(Config):
         self.embed_mult: float = kwargs.get("embed_mult", 1.0)
         self.qk_norm: bool = kwargs.get("qk_norm", False)
         self.stream_penalty: float = kwargs.get("stream_penalty", 0.0)
+        # zero-init every block's output layers (attention Wo, feed-forward Wd): each block starts as the identity
+        self.zero_out: bool = kwargs.get("zero_out", True)
         self.mup_width: int = kwargs.get("mup_width", 0)
         self.mup_ff: int = kwargs.get("mup_ff", 0)
         self.mup_head: int = kwargs.get("mup_head", 0)
